@@ -38,6 +38,7 @@ local LastPrimarySignal = setmetatable({}, { __mode = "k" })
 local LastFallbackSignal = setmetatable({}, { __mode = "k" })
 local LastQueuedImpact = setmetatable({}, { __mode = "k" })
 local SeenTracks = setmetatable({}, { __mode = "k" })
+local SeenM1Tracks = setmetatable({}, { __mode = "k" })
 local AttachedCharacters = setmetatable({}, { __mode = "k" })
 
 local function keepConnection(connection)
@@ -82,23 +83,35 @@ if type(Block) ~= "table" or type(Block.Block) ~= "function" or type(Block.Unblo
     warn("[ALEMANHA HUB] Block.Block / Block.Unblock are unavailable. Auto Parry cannot run.")
 end
 
--- Game modules used to identify the opponent's actual M2 animation and its hit delay.
+-- Combat modules and current style data from the live Gakuran build.
 local CombatAnimationUtils
 local CombatConfig
 local CombatStepUtils
 local CombatAwakenedUtils
+local CombatUtils
+
+local function safeRequire(instance)
+    if not instance or not instance:IsA("ModuleScript") then
+        return nil
+    end
+    local ok, result = pcall(require, instance)
+    if ok then
+        return result
+    end
+    return nil
+end
 
 pcall(function()
-    CombatAnimationUtils = require(ReplicatedStorage.Shared.Utils.CombatAnimationUtils)
-end)
-pcall(function()
-    CombatConfig = require(ReplicatedStorage.Shared.Config.CombatConfig)
-end)
-pcall(function()
-    CombatStepUtils = require(ReplicatedStorage.Shared.Utils.CombatStepUtils)
-end)
-pcall(function()
-    CombatAwakenedUtils = require(ReplicatedStorage.Shared.Utils.CombatAwakenedUtils)
+    local shared = ReplicatedStorage:WaitForChild("Shared", 15)
+    local utils = shared and shared:WaitForChild("Utils", 15)
+    local configFolder = shared and shared:WaitForChild("Config", 15)
+    local packages = ReplicatedStorage:WaitForChild("Packages", 15)
+
+    CombatAnimationUtils = safeRequire(utils and utils:FindFirstChild("CombatAnimationUtils"))
+    CombatConfig = safeRequire(configFolder and configFolder:FindFirstChild("CombatConfig"))
+    CombatStepUtils = safeRequire(utils and utils:FindFirstChild("CombatStepUtils"))
+    CombatAwakenedUtils = safeRequire(utils and utils:FindFirstChild("CombatAwakenedUtils"))
+    CombatUtils = safeRequire(packages and packages:FindFirstChild("CombatUtils"))
 end)
 
 local function log(...)
@@ -124,9 +137,8 @@ local function getRoot(character)
 end
 
 local function getDistance(attacker)
-    local localCharacter = getCharacter()
+    local localRoot = getRoot(getCharacter())
     local attackerRoot = getRoot(attacker)
-    local localRoot = getRoot(localCharacter)
 
     if not attackerRoot or not localRoot then
         return math.huge
@@ -135,10 +147,8 @@ local function getDistance(attacker)
     return (attackerRoot.Position - localRoot.Position).Magnitude
 end
 
--- Rotation is measured around the local character's facing direction.
--- 90 degrees = narrow front cone (+/- 45 degrees).
--- 180 degrees = front half of the character (+/- 90 degrees).
--- 360 degrees = all directions, including behind the character.
+-- Rotation is checked against the attacker's current position relative to our facing.
+-- 90 = front cone, 180 = front half, 360 = all directions.
 local function isInsideParryRotation(attacker)
     local rotation = Settings.ParryRotation
     if rotation >= 360 then
@@ -199,7 +209,6 @@ local function getOneWayPing()
     end)
 
     if ok and type(ping) == "number" then
-        -- Player:GetNetworkPing returns round-trip latency; estimate one-way as RTT / 2.
         return math.clamp(ping * 0.5, 0, 0.125)
     end
 
@@ -225,7 +234,7 @@ local function canStartParry()
         return false
     end
 
-    -- Do not cancel a manually-held block from the player.
+    -- Never cancel a block being held manually by the player.
     if character:GetAttribute("Blocking") == true and not AutoBlockOwned then
         return false
     end
@@ -248,7 +257,6 @@ local function performParry(attacker, attackType)
         return
     end
 
-    -- Refresh an Auto Parry tap if a second attack arrives while our tap is held.
     if AutoBlockOwned then
         pcall(Block.Unblock)
         AutoBlockOwned = false
@@ -266,8 +274,6 @@ local function performParry(attacker, attackType)
     LastParry = now
     log("Parry input:", attackType, "from", attacker.Name)
 
-    -- Block.Block can also submit a buffered parry without entering the held
-    -- Blocking state. Only call Unblock for a tap that this script actually owns.
     if character:GetAttribute("Blocking") ~= true then
         return
     end
@@ -288,8 +294,6 @@ local function performParry(attacker, attackType)
     end)
 end
 
--- Delay is measured from the local detection moment. The outbound one-way ping
--- is subtracted so the server receives the block close to the predicted impact.
 local function queueParryAfter(attacker, remainingSeconds, attackType, primary)
     if not Settings.Enabled or type(remainingSeconds) ~= "number" then
         return
@@ -313,49 +317,6 @@ local function queueParryAfter(attacker, remainingSeconds, attackType, primary)
         end
         performParry(attacker, attackType)
     end)
-end
-
--- M1: the dump confirms the server broadcasts:
--- "M1Windup", character, animationId, serverStartTime, serverHitTime,
--- hitboxDelay, animationSpeed.
-local function connectM1Windup()
-    local shared = ReplicatedStorage:WaitForChild("Shared", 15)
-    local network = shared and shared:WaitForChild("Network", 15)
-    local remote = network and network:WaitForChild("CombatBroadcastURE", 15)
-
-    if not remote or not remote:IsA("UnreliableRemoteEvent") then
-        warn("[ALEMANHA HUB] CombatBroadcastURE not found; M1 windup detection is unavailable.")
-        return
-    end
-
-    keepConnection(remote.OnClientEvent:Connect(function(eventName, attacker, animationId, serverStartTime, serverHitTime)
-        if eventName ~= "M1Windup" or not Settings.Enabled then
-            return
-        end
-
-        if typeof(attacker) ~= "Instance" or not attacker:IsA("Model") then
-            return
-        end
-
-        if typeof(serverHitTime) ~= "number" then
-            return
-        end
-
-        if not isValidTarget(attacker) then
-            return
-        end
-
-        local previousImpact = LastQueuedImpact[attacker]
-        if type(previousImpact) == "number" and math.abs(previousImpact - serverHitTime) < 0.055 then
-            return
-        end
-        LastQueuedImpact[attacker] = serverHitTime
-
-        local secondsUntilImpact = serverHitTime - Workspace:GetServerTimeNow()
-        queueParryAfter(attacker, secondsUntilImpact, "M1", true)
-    end))
-
-    log("M1Windup listener connected.")
 end
 
 local function normalizedAnimationId(animationId)
@@ -387,80 +348,132 @@ local function getStyleInfo(character)
     return style, configKey
 end
 
-local function getM2AnimationIndex(character)
-    local idSet = {}
-    local nameSet = {
-        m2 = true,
-        m2miss = true,
-        momentumm2 = true,
-    }
-
-    local style, configKey = getStyleInfo(character)
-
-    local function addFolder(folder)
-        if not folder then
-            return
+local function getStyleConfig(configKey, style)
+    if CombatConfig and type(CombatConfig.GetStyleConfig) == "function" then
+        local ok, result = pcall(CombatConfig.GetStyleConfig, configKey)
+        if ok and type(result) == "table" then
+            return result
         end
+        ok, result = pcall(CombatConfig.GetStyleConfig, style)
+        if ok and type(result) == "table" then
+            return result
+        end
+    end
 
-        for _, child in ipairs(folder:GetChildren()) do
-            if child:IsA("Animation") then
-                local lowerName = string.lower(child.Name)
-                if nameSet[lowerName] or string.find(lowerName, "m2", 1, true) then
-                    nameSet[lowerName] = true
-                    local id = normalizedAnimationId(child.AnimationId)
-                    if id ~= "" then
-                        idSet[id] = true
-                    end
-                end
-            end
+    if CombatConfig and type(CombatConfig.Styles) == "table" then
+        return CombatConfig.Styles[configKey] or CombatConfig.Styles[style]
+    end
+
+    return nil
+end
+
+local function getAnimationFolders(character, style)
+    local folders = {}
+    local seen = {}
+
+    local function add(folder)
+        if folder and folder:IsA("Folder") and not seen[folder] then
+            seen[folder] = true
+            table.insert(folders, folder)
         end
     end
 
     if CombatAnimationUtils and type(CombatAnimationUtils.GetCombatAnimsFolderForCharacter) == "function" then
         local ok, folder = pcall(CombatAnimationUtils.GetCombatAnimsFolderForCharacter, character)
         if ok then
-            addFolder(folder)
+            add(folder)
         end
     end
 
     if CombatAwakenedUtils and type(CombatAwakenedUtils.GetAnimsFolder) == "function" then
         local ok, folder = pcall(CombatAwakenedUtils.GetAnimsFolder, style)
         if ok then
-            addFolder(folder)
+            add(folder)
         end
     end
 
-    -- Include style-specific M2 animation names from CombatConfig.M2Variants.
+    return folders
+end
+
+local M1TrackSteps = {
+    ["1stm1"] = 1,
+    ["2ndm1"] = 2,
+    ["3rdm1"] = 3,
+    ["4thm1"] = 4,
+}
+
+local function isM2AttackAnimationName(name)
+    local lowerName = string.lower(name or "")
+    if lowerName == "m2" or lowerName == "m2miss" or lowerName == "momentumm2" then
+        return true
+    end
+
+    if string.match(lowerName, "^m2[%w_]*$") then
+        if string.find(lowerName, "success", 1, true)
+            or string.find(lowerName, "ehit", 1, true)
+            or string.find(lowerName, "victim", 1, true) then
+            return false
+        end
+        return true
+    end
+
+    return false
+end
+
+local function getAttackAnimationIndex(character)
+    local m1Ids = {}
+    local m2Ids = {}
+    local m2Names = {
+        m2 = true,
+        m2miss = true,
+        momentumm2 = true,
+    }
+
+    local style, configKey = getStyleInfo(character)
+    local folders = getAnimationFolders(character, style)
+
+    local function indexFolder(folder)
+        for _, item in ipairs(folder:GetDescendants()) do
+            if item:IsA("Animation") then
+                local name = string.lower(item.Name)
+                local id = normalizedAnimationId(item.AnimationId)
+
+                local step = M1TrackSteps[name]
+                if step and id ~= "" then
+                    m1Ids[id] = step
+                end
+
+                if isM2AttackAnimationName(name) then
+                    m2Names[name] = true
+                    if id ~= "" then
+                        m2Ids[id] = true
+                    end
+                end
+            end
+        end
+    end
+
+    for _, folder in ipairs(folders) do
+        indexFolder(folder)
+    end
+
+    -- Add every M2 animation name declared by the live CombatConfig.
     if CombatConfig and type(CombatConfig.GetStyleM2Variants) == "function" then
-        for _, key in ipairs({ configKey, style }) do
-            local ok, variants = pcall(CombatConfig.GetStyleM2Variants, key)
-            if ok and type(variants) == "table" then
-                for _, variant in pairs(variants) do
-                    if type(variant) == "table" and type(variant.Anim) == "string" then
-                        local variantName = variant.Anim
-                        nameSet[string.lower(variantName)] = true
+        -- Use the resolved config key (including @awakened / @aerial).
+        -- This respects explicit M2Variants = false overrides in the latest config.
+        local ok, variants = pcall(CombatConfig.GetStyleM2Variants, configKey)
+        if ok and type(variants) == "table" then
+            for _, variant in pairs(variants) do
+                if type(variant) == "table" and type(variant.Anim) == "string" then
+                    local variantName = string.lower(variant.Anim)
+                    m2Names[variantName] = true
 
-                        local foldersToSearch = {}
-                        if CombatAnimationUtils and type(CombatAnimationUtils.GetCombatAnimsFolderForCharacter) == "function" then
-                            local folderOK, folder = pcall(CombatAnimationUtils.GetCombatAnimsFolderForCharacter, character)
-                            if folderOK and folder then
-                                table.insert(foldersToSearch, folder)
-                            end
-                        end
-                        if CombatAwakenedUtils and type(CombatAwakenedUtils.GetAnimsFolder) == "function" then
-                            local folderOK, folder = pcall(CombatAwakenedUtils.GetAnimsFolder, style)
-                            if folderOK and folder then
-                                table.insert(foldersToSearch, folder)
-                            end
-                        end
-
-                        for _, folder in ipairs(foldersToSearch) do
-                            local animation = folder:FindFirstChild(variantName)
-                            if animation and animation:IsA("Animation") then
-                                local id = normalizedAnimationId(animation.AnimationId)
-                                if id ~= "" then
-                                    idSet[id] = true
-                                end
+                    for _, folder in ipairs(folders) do
+                        local candidate = folder:FindFirstChild(variant.Anim, true)
+                        if candidate and candidate:IsA("Animation") then
+                            local id = normalizedAnimationId(candidate.AnimationId)
+                            if id ~= "" then
+                                m2Ids[id] = true
                             end
                         end
                     end
@@ -469,7 +482,124 @@ local function getM2AnimationIndex(character)
         end
     end
 
-    return idSet, nameSet
+    -- Chain-style M2 follow-ups can use a non-standard name, e.g. M2Part2.
+    local styleConfig = getStyleConfig(configKey, style)
+    local chain = styleConfig and styleConfig.M2ChainAnim
+    if type(chain) == "table" and type(chain.Anim) == "string" then
+        local chainName = string.lower(chain.Anim)
+        m2Names[chainName] = true
+
+        for _, folder in ipairs(folders) do
+            local candidate = folder:FindFirstChild(chain.Anim, true)
+            if candidate and candidate:IsA("Animation") then
+                local id = normalizedAnimationId(candidate.AnimationId)
+                if id ~= "" then
+                    m2Ids[id] = true
+                end
+            end
+        end
+    end
+
+    return m1Ids, m2Ids, m2Names
+end
+
+local function getM1Step(character, track)
+    local animation
+    local ok = pcall(function()
+        animation = track.Animation
+    end)
+    if not ok or not animation then
+        return nil
+    end
+
+    local name = string.lower(animation.Name or "")
+    local step = M1TrackSteps[name]
+    if step then
+        return step
+    end
+
+    local m1Ids = getAttackAnimationIndex(character)
+    local id = normalizedAnimationId(animation.AnimationId)
+    return id ~= "" and m1Ids[id] or nil
+end
+
+local function getTrackPlayback(track)
+    local speed = 1
+    local timePosition = 0
+
+    pcall(function()
+        if type(track.Speed) == "number" and track.Speed > 0.05 then
+            speed = track.Speed
+        end
+        if type(track.TimePosition) == "number" and track.TimePosition >= 0 then
+            timePosition = track.TimePosition
+        end
+    end)
+
+    return speed, timePosition
+end
+
+-- M1 timing is style/combo-specific in the new CombatConfig.
+-- M1Windup remains authoritative; this config-based calculation is fallback only.
+local function getM1RemainingDelay(character, track, comboStep)
+    local style, configKey = getStyleInfo(character)
+    local attackSpeed = 1
+
+    if CombatUtils and type(CombatUtils.GetCharacterAttackSpeedMultiplier) == "function" then
+        local ok, result = pcall(CombatUtils.GetCharacterAttackSpeedMultiplier, character)
+        if ok and type(result) == "number" and result > 0 then
+            attackSpeed = result
+        end
+    end
+
+    local styleAnimSpeed = 1
+    local scaledStyleDelay
+
+    if CombatConfig and type(CombatConfig.GetStyleM1AnimSpeed) == "function" then
+        local ok, result = pcall(CombatConfig.GetStyleM1AnimSpeed, configKey, comboStep, attackSpeed)
+        if not ok or type(result) ~= "number" then
+            ok, result = pcall(CombatConfig.GetStyleM1AnimSpeed, style, comboStep, attackSpeed)
+        end
+        if ok and type(result) == "number" and result > 0 then
+            styleAnimSpeed = result
+        end
+    end
+
+    if CombatConfig and type(CombatConfig.GetScaledStyleM1HitboxDelay) == "function" then
+        local ok, result = pcall(CombatConfig.GetScaledStyleM1HitboxDelay, configKey, comboStep, attackSpeed)
+        if not ok or type(result) ~= "number" then
+            ok, result = pcall(CombatConfig.GetScaledStyleM1HitboxDelay, style, comboStep, attackSpeed)
+        end
+        if ok and type(result) == "number" then
+            scaledStyleDelay = result
+        end
+    end
+
+    if type(scaledStyleDelay) ~= "number" then
+        local styleConfig = getStyleConfig(configKey, style)
+        local baseDelay = CombatConfig and CombatConfig.M1
+            and CombatConfig.M1.DefaultHitboxDelay or 0.32
+        if styleConfig and type(styleConfig.M1HitboxDelay) == "number" then
+            baseDelay = styleConfig.M1HitboxDelay
+        end
+        local offsets = styleConfig and styleConfig.M1HitboxDelayOffsets
+        local offset = type(offsets) == "table" and offsets[comboStep] or 0
+        if type(offset) ~= "number" then
+            offset = 0
+        end
+        scaledStyleDelay = math.max(0, baseDelay + offset) / attackSpeed
+    end
+
+    local expectedTrackSpeed = attackSpeed * styleAnimSpeed
+    local actualTrackSpeed, timePosition = getTrackPlayback(track)
+    if actualTrackSpeed <= 0.05 then
+        actualTrackSpeed = expectedTrackSpeed
+    end
+
+    -- The game converts its scaled M1 delay into animation-track time before
+    -- announcing the server hit timestamp. Mirror that calculation here.
+    local hitboxTrackTime = scaledStyleDelay * expectedTrackSpeed
+    return math.max(0, (hitboxTrackTime - timePosition) / actualTrackSpeed)
 end
 
 local function isM2Track(character, track)
@@ -481,96 +611,145 @@ local function isM2Track(character, track)
         return false
     end
 
-    local animationId = normalizedAnimationId(animation.AnimationId)
-    local animationName = string.lower(animation.Name or "")
-    local idSet, nameSet = getM2AnimationIndex(character)
+    local m1Ids, m2Ids, m2Names = getAttackAnimationIndex(character)
+    local id = normalizedAnimationId(animation.AnimationId)
+    local name = string.lower(animation.Name or "")
 
-    if animationId ~= "" and idSet[animationId] then
+    if id ~= "" and m2Ids[id] then
         return true
     end
 
-    if nameSet[animationName] then
+    if m2Names[name] then
         return true
     end
 
-    -- Fallback only when style assets are not available to this client.
-    if next(idSet) == nil then
-        return animationName == "m2"
-            or animationName == "m2miss"
-            or animationName == "momentumm2"
-            or string.match(animationName, "^m2[%w_]*$") ~= nil
+    -- Last-resort matching for assets whose folders have not replicated yet.
+    if next(m2Ids) == nil then
+        return isM2AttackAnimationName(name)
     end
 
     return false
 end
 
-local function getM2RemainingDelay(character, track)
-    -- Use the same default hitbox delay as the game's CombatConfig.
-    -- Do not clamp this to M2.MinWindup: the game's M2 client uses the
-    -- style-specific hitbox delay directly, scaled by the animation speed.
-    local delay = 0.3
-    if CombatConfig and type(CombatConfig.M2) == "table"
-        and type(CombatConfig.M2.DefaultHitboxDelay) == "number" then
-        delay = CombatConfig.M2.DefaultHitboxDelay
+local function scaleM2HitboxDelay(delay, speed)
+    if CombatConfig and type(CombatConfig.GetScaledHitboxDelay) == "function" then
+        local ok, result = pcall(CombatConfig.GetScaledHitboxDelay, delay, speed)
+        if ok and type(result) == "number" then
+            return result
+        end
+    end
+    return delay / math.max(speed, 0.05)
+end
+
+-- The current CombatConfig includes style-specific M2 delays, directional
+-- variants and multi-hit timelines. Use its methods instead of a static timer.
+local function getM2RemainingDelays(character, track)
+    local style, configKey = getStyleInfo(character)
+    local speed, timePosition = getTrackPlayback(track)
+    local elapsed = timePosition / speed
+
+    local variantId
+    if CombatStepUtils and type(CombatStepUtils.ResolveM2VariantId) == "function" then
+        local ok, result = pcall(CombatStepUtils.ResolveM2VariantId, configKey, character)
+        if ok then
+            variantId = result
+        end
     end
 
-    local style, configKey = getStyleInfo(character)
+    local hakariDouble = style == "hakari"
+        and character:GetAttribute("HakariM2DoubleWindow") == true
 
-    if CombatConfig then
-        local variantId
-        if CombatStepUtils and type(CombatStepUtils.ResolveM2VariantId) == "function" then
-            local ok, result = pcall(CombatStepUtils.ResolveM2VariantId, style, character)
-            if ok then
-                variantId = result
-            end
+    local delays
+    if CombatConfig and type(CombatConfig.GetStyleM2MultiHitDelays) == "function" then
+        local ok, result = pcall(CombatConfig.GetStyleM2MultiHitDelays, configKey)
+        if not ok or type(result) ~= "table" then
+            ok, result = pcall(CombatConfig.GetStyleM2MultiHitDelays, style)
         end
+        if ok and type(result) == "table" and #result >= 2 then
+            delays = result
+        end
+    end
 
-        local baseDelay = nil
-        if type(CombatConfig.GetStyleM2HitboxDelay) == "function" then
-            local hakariDouble = style == "hakari" and character:GetAttribute("HakariM2DoubleWindow") == true
-            local ok, result = pcall(CombatConfig.GetStyleM2HitboxDelay, configKey, hakariDouble, variantId)
+    if not delays then
+        local baseDelay = CombatConfig and CombatConfig.M2
+            and CombatConfig.M2.DefaultHitboxDelay or 0.3
+
+        if CombatConfig and type(CombatConfig.GetStyleM2HitboxDelay) == "function" then
+            local ok, result = pcall(
+                CombatConfig.GetStyleM2HitboxDelay,
+                configKey,
+                hakariDouble,
+                variantId
+            )
             if not ok or type(result) ~= "number" then
-                ok, result = pcall(CombatConfig.GetStyleM2HitboxDelay, style, hakariDouble, variantId)
+                ok, result = pcall(
+                    CombatConfig.GetStyleM2HitboxDelay,
+                    style,
+                    hakariDouble,
+                    variantId
+                )
             end
             if ok and type(result) == "number" then
                 baseDelay = result
             end
+        else
+            local styleConfig = getStyleConfig(configKey, style)
+            if styleConfig and type(styleConfig.M2HitboxDelay) == "number" then
+                baseDelay = styleConfig.M2HitboxDelay
+            end
         end
 
-        local speed = 1
-        pcall(function()
-            if type(track.Speed) == "number" and track.Speed > 0.05 then
-                speed = track.Speed
-            end
-        end)
+        delays = { baseDelay }
+    end
 
-        if baseDelay and type(CombatConfig.GetScaledHitboxDelay) == "function" then
-            local ok, scaled = pcall(CombatConfig.GetScaledHitboxDelay, baseDelay, speed)
-            if ok and type(scaled) == "number" then
-                delay = scaled
+    local remaining = {}
+    for index, hitDelay in ipairs(delays) do
+        if type(hitDelay) == "number" and hitDelay >= 0 then
+            local scaled = scaleM2HitboxDelay(hitDelay, speed)
+            local left = scaled - elapsed
+            if left >= -0.015 then
+                table.insert(remaining, math.max(0, left))
             end
-        elseif baseDelay then
-            delay = baseDelay / speed
         end
     end
 
-    local speed = 1
-    local timePosition = 0
-    pcall(function()
-        if type(track.Speed) == "number" and track.Speed > 0.05 then
-            speed = track.Speed
-        end
-        if type(track.TimePosition) == "number" then
-            timePosition = track.TimePosition
-        end
-    end)
+    return remaining
+end
 
-    local elapsed = math.max(0, timePosition / speed)
-    return math.max(0, delay - elapsed)
+local function handleM1Track(character, track)
+    if not Settings.Enabled or not track or SeenM1Tracks[track] then
+        return
+    end
+
+    local comboStep = getM1Step(character, track)
+    if not comboStep then
+        return
+    end
+
+    SeenM1Tracks[track] = true
+    if not isValidTarget(character) then
+        return
+    end
+
+    -- Give the authoritative M1Windup broadcast time to arrive first.
+    task.delay(0.075, function()
+        if not Settings.Enabled or not isValidTarget(character) then
+            return
+        end
+
+        local lastPrimary = LastPrimarySignal[character] or -math.huge
+        if os.clock() - lastPrimary < 0.24 then
+            return
+        end
+
+        local remaining = getM1RemainingDelay(character, track, comboStep)
+        LastFallbackSignal[character] = os.clock()
+        queueParryAfter(character, remaining, "M1 style timing fallback", false)
+    end)
 end
 
 local function handleM2Track(character, track)
-    if not Settings.Enabled or SeenTracks[track] then
+    if not Settings.Enabled or not track or SeenTracks[track] then
         return
     end
 
@@ -578,51 +757,91 @@ local function handleM2Track(character, track)
         return
     end
 
-    SeenTracks[track] = true
     if not isValidTarget(character) then
         return
     end
 
-    local remaining = getM2RemainingDelay(character, track)
-    queueParryAfter(character, remaining, "M2", true)
+    SeenTracks[track] = true
+
+    local remainingDelays = getM2RemainingDelays(character, track)
+    for index, remaining in ipairs(remainingDelays) do
+        queueParryAfter(character, remaining, "M2 hit " .. tostring(index), index == 1)
+    end
 end
 
-local function attributeFallback(character, attributeName)
+-- Attribute changes are only a hint: inspect the active replicated tracks and
+-- use each style's actual config timing instead of generic 0.3/0.4 second guesses.
+local function scanActiveAttackTracks(character)
     if not Settings.Enabled or not isValidTarget(character) then
         return
     end
 
-    local now = os.clock()
-    if now - (LastFallbackSignal[character] or 0) < 0.20 then
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+    if not animator then
         return
     end
 
-    -- Let authoritative M1Windup / M2 animation signals win when they arrive.
-    task.delay(0.06, function()
-        if not Settings.Enabled or not isValidTarget(character) then
+    for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+        handleM1Track(character, track)
+        handleM2Track(character, track)
+    end
+end
+
+-- M1: server sends an authoritative hit timestamp generated using the latest
+-- CombatConfig style/combo timing. This remains the preferred M1 signal.
+local function connectM1Windup()
+    local shared = ReplicatedStorage:WaitForChild("Shared", 15)
+    local network = shared and shared:WaitForChild("Network", 15)
+    local remote = network and network:WaitForChild("CombatBroadcastURE", 15)
+
+    if not remote or not remote:IsA("UnreliableRemoteEvent") then
+        warn("[ALEMANHA HUB] CombatBroadcastURE not found; M1 windup event unavailable.")
+        return
+    end
+
+    keepConnection(remote.OnClientEvent:Connect(function(
+        eventName,
+        attacker,
+        animationId,
+        serverStartTime,
+        serverHitTime,
+        hitboxDelay,
+        animationSpeed
+    )
+        if eventName ~= "M1Windup" or not Settings.Enabled then
             return
         end
 
-        if now - (LastPrimarySignal[character] or -math.huge) < 0.22 then
+        if typeof(attacker) ~= "Instance" or not attacker:IsA("Model") then
             return
         end
 
-        local fallbackDelay = 0.32
-        if attributeName == "M2" or character:GetAttribute("M2") == true then
-            fallbackDelay = 0.4
-        elseif attributeName == "M1" or character:GetAttribute("M1") == true then
-            fallbackDelay = 0.30
+        if typeof(serverHitTime) ~= "number" or not isValidTarget(attacker) then
+            return
         end
 
-        LastFallbackSignal[character] = os.clock()
-        queueParryAfter(character, fallbackDelay, "CombatAttacking fallback", false)
-    end)
+        local previousImpact = LastQueuedImpact[attacker]
+        if type(previousImpact) == "number"
+            and math.abs(previousImpact - serverHitTime) < 0.055 then
+            return
+        end
+
+        LastQueuedImpact[attacker] = serverHitTime
+        LastPrimarySignal[attacker] = os.clock()
+
+        local secondsUntilImpact = serverHitTime - Workspace:GetServerTimeNow()
+        queueParryAfter(attacker, secondsUntilImpact, "M1", false)
+    end))
+
+    log("M1Windup listener connected; CombatConfig-driven M1 timing is active.")
 end
 
 local function attachCharacter(player, character)
     if not character or AttachedCharacters[character] or player == LocalPlayer then
         return
     end
+
     AttachedCharacters[character] = true
 
     for _, attributeName in ipairs({ "M1", "M2", "CombatAttacking" }) do
@@ -630,18 +849,19 @@ local function attachCharacter(player, character)
         keepCharacterConnection(character, character:GetAttributeChangedSignal(attributeName):Connect(function()
             local isActive = character:GetAttribute(attributeName) == true
             if isActive and not wasActive then
-                attributeFallback(character, attributeName)
+                scanActiveAttackTracks(character)
             end
             wasActive = isActive
         end))
 
         if wasActive then
-            attributeFallback(character, attributeName)
+            scanActiveAttackTracks(character)
         end
     end
 
     task.spawn(function()
-        local humanoid = character:FindFirstChildOfClass("Humanoid") or character:WaitForChild("Humanoid", 10)
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+            or character:WaitForChild("Humanoid", 10)
         if not humanoid or not character.Parent or player.Character ~= character then
             return
         end
@@ -652,11 +872,13 @@ local function attachCharacter(player, character)
             end
 
             keepCharacterConnection(character, animator.AnimationPlayed:Connect(function(track)
+                handleM1Track(character, track)
                 handleM2Track(character, track)
             end))
 
-            -- Catch an M2 track that began just before the Animator listener attached.
+            -- Also inspect tracks already playing when the Animator listener attaches.
             for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+                handleM1Track(character, track)
                 handleM2Track(character, track)
             end
         end
@@ -707,6 +929,16 @@ keepConnection(Players.PlayerRemoving:Connect(function(player)
 end))
 
 connectM1Windup()
+
+local styleCount = 0
+if CombatConfig and type(CombatConfig.Styles) == "table" then
+    for _ in pairs(CombatConfig.Styles) do
+        styleCount = styleCount + 1
+    end
+end
+log("Live CombatConfig loaded. Registered style configs:", styleCount)
+log("M1: server M1Windup + style/combo-specific track fallback.")
+log("M2: style/variant hitbox delays + multi-hit timings from CombatConfig.")
 
 -- Compact ALEMANHA HUB interface: Auto Parry + Parry Rotation + Parry Distance.
 local GUI_NAME = "ALEMANHA_HUB_GUI"
@@ -770,14 +1002,14 @@ local FlagCorner = Instance.new("UICorner")
 FlagCorner.CornerRadius = UDim.new(0, 2)
 FlagCorner.Parent = Flag
 
-local function addFlagStripe(name, color, y)
+local function addFlagStripe(name, color, y, parent)
     local stripe = Instance.new("Frame")
     stripe.Name = name
     stripe.Size = UDim2.new(1, 0, 1 / 3, 0)
     stripe.Position = UDim2.new(0, 0, y, 0)
     stripe.BackgroundColor3 = color
     stripe.BorderSizePixel = 0
-    stripe.Parent = Flag
+    stripe.Parent = parent or Flag
 end
 
 addFlagStripe("Black", Color3.fromRGB(0, 0, 0), 0)
@@ -786,7 +1018,7 @@ addFlagStripe("Gold", Color3.fromRGB(255, 190, 0), 2 / 3)
 
 local Title = Instance.new("TextLabel")
 Title.Name = "Title"
-Title.Size = UDim2.new(1, -32, 1, 0)
+Title.Size = UDim2.new(1, -62, 1, 0)
 Title.Position = UDim2.fromOffset(32, 0)
 Title.BackgroundTransparency = 1
 Title.Font = Enum.Font.GothamBold
@@ -795,6 +1027,61 @@ Title.TextColor3 = Color3.fromRGB(125, 12, 12)
 Title.TextSize = 17
 Title.TextXAlignment = Enum.TextXAlignment.Left
 Title.Parent = Header
+
+-- Minimize control: hides the panel and leaves a draggable German-flag button.
+local MinimizeButton = Instance.new("TextButton")
+MinimizeButton.Name = "MinimizeButton"
+MinimizeButton.Size = UDim2.fromOffset(25, 27)
+MinimizeButton.Position = UDim2.new(1, -25, 0, 4)
+MinimizeButton.BackgroundTransparency = 1
+MinimizeButton.BorderSizePixel = 0
+MinimizeButton.AutoButtonColor = true
+MinimizeButton.Font = Enum.Font.GothamBold
+MinimizeButton.Text = "—"
+MinimizeButton.TextColor3 = Color3.fromRGB(235, 235, 235)
+MinimizeButton.TextSize = 17
+MinimizeButton.ZIndex = 5
+MinimizeButton.Parent = Header
+
+-- Floating icon shown while the main panel is minimized.
+local MinimizedButton = Instance.new("TextButton")
+MinimizedButton.Name = "ALEMANHA_HUB_RestoreButton"
+MinimizedButton.Size = UDim2.fromOffset(46, 46)
+MinimizedButton.Position = UDim2.new(0.5, -23, 0.5, -23)
+MinimizedButton.BackgroundColor3 = Color3.fromRGB(5, 5, 6)
+MinimizedButton.BorderSizePixel = 0
+MinimizedButton.AutoButtonColor = false
+MinimizedButton.Text = ""
+MinimizedButton.Visible = false
+MinimizedButton.ZIndex = 20
+MinimizedButton.Parent = ScreenGui
+
+local MinimizedCorner = Instance.new("UICorner")
+MinimizedCorner.CornerRadius = UDim.new(0, 9)
+MinimizedCorner.Parent = MinimizedButton
+
+local MinimizedStroke = Instance.new("UIStroke")
+MinimizedStroke.Color = Color3.fromRGB(95, 12, 12)
+MinimizedStroke.Thickness = 1.4
+MinimizedStroke.Transparency = 0.05
+MinimizedStroke.Parent = MinimizedButton
+
+local MinimizedFlag = Instance.new("Frame")
+MinimizedFlag.Name = "GermanFlag"
+MinimizedFlag.Size = UDim2.fromOffset(28, 20)
+MinimizedFlag.Position = UDim2.new(0.5, -14, 0.5, -10)
+MinimizedFlag.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+MinimizedFlag.BorderSizePixel = 0
+MinimizedFlag.ZIndex = 21
+MinimizedFlag.Parent = MinimizedButton
+
+local MinimizedFlagCorner = Instance.new("UICorner")
+MinimizedFlagCorner.CornerRadius = UDim.new(0, 2)
+MinimizedFlagCorner.Parent = MinimizedFlag
+
+addFlagStripe("Black", Color3.fromRGB(0, 0, 0), 0, MinimizedFlag)
+addFlagStripe("Red", Color3.fromRGB(190, 0, 0), 1 / 3, MinimizedFlag)
+addFlagStripe("Gold", Color3.fromRGB(255, 190, 0), 2 / 3, MinimizedFlag)
 
 local Divider = Instance.new("Frame")
 Divider.Name = "Divider"
@@ -1007,6 +1294,114 @@ keepConnection(rotationMinus.Activated:Connect(function() changeRotation(-1) end
 keepConnection(rotationPlus.Activated:Connect(function() changeRotation(1) end))
 keepConnection(distanceMinus.Activated:Connect(function() changeDistance(-1) end))
 keepConnection(distancePlus.Activated:Connect(function() changeDistance(1) end))
+
+local function setMinimized(minimized)
+    if minimized then
+        local panelPosition = Main.AbsolutePosition
+        local panelSize = Main.AbsoluteSize
+        local iconSize = MinimizedButton.AbsoluteSize
+
+        MinimizedButton.Position = UDim2.fromOffset(
+            panelPosition.X + (panelSize.X - iconSize.X) * 0.5,
+            panelPosition.Y + (panelSize.Y - iconSize.Y) * 0.5
+        )
+        Main.Visible = false
+        MinimizedButton.Visible = true
+        log("Panel minimized.")
+    else
+        local camera = Workspace.CurrentCamera
+        local viewport = camera and camera.ViewportSize or Vector2.new(1920, 1080)
+        local iconPosition = MinimizedButton.AbsolutePosition
+        local panelSize = Main.AbsoluteSize
+
+        -- Reopen around the floating icon and keep the full panel on-screen.
+        local x = iconPosition.X + MinimizedButton.AbsoluteSize.X * 0.5 - panelSize.X * 0.5
+        local y = iconPosition.Y + MinimizedButton.AbsoluteSize.Y * 0.5 - panelSize.Y * 0.5
+        x = math.clamp(x, 0, math.max(0, viewport.X - panelSize.X))
+        y = math.clamp(y, 0, math.max(0, viewport.Y - panelSize.Y))
+
+        Main.Position = UDim2.fromOffset(x, y)
+        MinimizedButton.Visible = false
+        Main.Visible = true
+        log("Panel restored.")
+    end
+end
+
+keepConnection(MinimizeButton.Activated:Connect(function()
+    setMinimized(true)
+end))
+
+-- The minimized flag can be dragged with mouse or touch. A drag does not trigger restore.
+do
+    local draggingIcon = false
+    local dragInput = nil
+    local dragStart = nil
+    local startPosition = nil
+    local movedIcon = false
+
+    keepConnection(MinimizedButton.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            draggingIcon = true
+            movedIcon = false
+            dragStart = input.Position
+            startPosition = MinimizedButton.Position
+            dragInput = input.UserInputType == Enum.UserInputType.Touch and input or nil
+        end
+    end))
+
+    keepConnection(MinimizedButton.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end))
+
+    keepConnection(UserInputService.InputChanged:Connect(function(input)
+        local isMouseMove = input.UserInputType == Enum.UserInputType.MouseMovement and dragInput == nil
+        local isTouchMove = dragInput ~= nil and input == dragInput
+
+        if draggingIcon and (isMouseMove or isTouchMove) then
+            local delta = input.Position - dragStart
+            if delta.Magnitude > 4 then
+                movedIcon = true
+            end
+
+            if movedIcon then
+                local camera = Workspace.CurrentCamera
+                local viewport = camera and camera.ViewportSize or Vector2.new(1920, 1080)
+                local iconSize = MinimizedButton.AbsoluteSize
+                local x = startPosition.X.Offset + delta.X
+                local y = startPosition.Y.Offset + delta.Y
+                x = math.clamp(x, 0, math.max(0, viewport.X - iconSize.X))
+                y = math.clamp(y, 0, math.max(0, viewport.Y - iconSize.Y))
+                MinimizedButton.Position = UDim2.fromOffset(x, y)
+            end
+        end
+    end))
+
+    keepConnection(UserInputService.InputEnded:Connect(function(input)
+        if draggingIcon and (
+            input.UserInputType == Enum.UserInputType.MouseButton1
+            or (dragInput ~= nil and input == dragInput)
+        ) then
+            draggingIcon = false
+            if movedIcon then
+                task.delay(0.15, function()
+                    movedIcon = false
+                end)
+            end
+            dragInput = nil
+        end
+    end))
+
+    keepConnection(MinimizedButton.Activated:Connect(function()
+        if movedIcon then
+            movedIcon = false
+            return
+        end
+        setMinimized(false)
+    end))
+end
 
 -- Drag the compact panel by its header (mouse and touch).
 do
